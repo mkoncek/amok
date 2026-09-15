@@ -1,3 +1,5 @@
+import sys
+
 from abc import ABC
 
 class ABC_named(ABC):
@@ -13,5 +15,7 @@ class ABC_named(ABC):
 	
 	@classmethod
 	def registry(cls):
-		return cls._registry
-		# return frozendict(cls._registry)
+		if sys.version_info.major <= 3 and sys.version_info.minor < 15:
+			return cls._registry
+		else:
+			return frozendict(cls._registry)
