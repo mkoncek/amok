@@ -1,0 +1,422 @@
+= Amok
+:toc: macro
+:toclevels: 2
+:source-highlighter: rouge
+
+Amok builds sets of interdependent RPM packages from source by running a chain of staged
+https://rpm-software-management.github.io/mock/[Mock] builds.
+The binary RPMs produced by each stage become build dependencies of the next stage, much like a chain build
+in a Koji side tag.
+Its motivating use case is bootstrapping Maven and its roughly 150 dependencies in Fedora.
+
+WARNING: Amok is a work-in-progress prototype. Its configuration format, commands and workspace layout may
+change at any time.
+
+Amok is not a replacement for the Maven Bootstrap Initiative (MBI) or its tooling,
+https://github.com/mizdebsk/mbici-workflow[mbici-workflow] and
+https://github.com/mizdebsk/mbici-config[mbici-config], but it is heavily inspired by them: the staged
+bootstrap builds, the per-stage macros and the configuration layout come from MBI, and amok can read
+mbici-config stage definitions.
+
+toc::[]
+
+== How it works
+
+A build is a linear pipeline of phases:
+
+. *platform*: records which distribution the builds run on: a stock Mock config such as
+  `fedora-rawhide-x86_64`, `fedora-43-x86_64`, `centos-stream-10-x86_64` or `almalinux-10-x86_64`.
+  Builds install packages from that distribution's live repositories with the config's own build root.
+. *sources*: checks that every component has a directory in `rpms/` and places the lookaside sources
+  (tarballs) listed in its `sources` file there. See <<package-sources>>.
+. *one build phase per stage*, in the order the stages are listed: for each component of the stage,
+  builds the SRPM, then the binary RPMs, then runs `createrepo_c` on the results to produce the stage repository.
+
+Each build sees the distribution repositories plus the repositories of all earlier stages, never its own
+stage's, so the packages of a stage are independent of each other. Stage repositories get a higher dnf
+priority than the distribution, and later stages a higher one than earlier stages, so a package built by
+amok always replaces the distribution's package and an earlier build, even with the same version-release.
+A typical MBI configuration first builds bootstrap stages with `_with_bootstrap` macros, then the
+non-bootstrap rebuilds, and finally the Ant dependencies.
+
+[[incremental-builds]]
+=== Incremental builds
+
+Every step records a stamp file with a fingerprint of its inputs and the hashes of its outputs, and is
+skipped while both are unchanged. Running `amok build` again therefore only redoes what is affected by
+your changes:
+
+[cols="1,3"]
+|===
+|Step |Redone when any of these changed
+
+|SRPM
+|The package's tracked files as they are on disk, uncommitted edits included (untracked files are
+ignored); its lookaside tarballs; the stage macros; the Mock configuration; the platform.
+
+|binary RPMs
+|The SRPM's content (file digests and requirements, so an SRPM rebuilt to the same content does not
+trigger a build); the stage macros; the Mock configuration; the platform; the content of every stage
+repository the build uses.
+
+|stage repository
+|The set of RPMs built in the stage.
+|===
+
+So a changed package is rebuilt, and with it every package of the later stages, because their
+repositories changed; packages of earlier stages and of the same stage are not touched.
+Deleted or modified outputs are rebuilt as well.
+
+A failed package is retried on every run. The rest of its stage is still built, but later stages wait
+until the whole stage succeeds.
+`amok build --force` rebuilds everything, `amok build --force <component>...` the given components.
+
+== Requirements
+
+* Python 3.12 or newer with `ruamel.yaml` (`python3-ruamel-yaml`)
+* `git` and `curl`
+* `createrepo_c` and `mock` with its distribution configs (`mock-core-configs`); your user must be a member
+  of the `mock` group
+
+On Fedora:
+
+[source,shell]
+----
+sudo dnf install python3 python3-ruamel-yaml git curl createrepo_c mock mock-core-configs
+sudo usermod -aG mock "$USER"   # log in again afterwards
+----
+
+[[quick-start]]
+== Quick start
+
+Amok is not packaged yet. Run it from a checkout of this repository, for example through an alias
+defined in the repository root:
+
+[source,shell]
+----
+alias amok="PYTHONPATH=$PWD/src python3 $PWD/src/__main__.py"
+----
+
+. Create a workspace from the Fedora Rawhide template:
++
+[source,shell]
+----
+amok -w ~/mbi init -t fedora
+----
++
+`-t fedora:43` would target Fedora 43 instead (dist-git branch `f43`).
+. Edit `~/mbi/amok.yaml` and list your stages and components under `phases` (see <<configuration>>).
+. Get the package sources into `~/mbi/rpms/`: clone the missing components, or make `rpms` a symlink to
+  your own directory of dist-git clones first (see <<package-sources>>):
++
+[source,shell]
+----
+amok -w ~/mbi git clone
+----
+. Check what will be built. This writes a summary to `target/plan.yaml`:
++
+[source,shell]
+----
+amok -w ~/mbi plan
+----
+. Build:
++
+[source,shell]
+----
+amok -w ~/mbi build
+----
+. Generate the HTML report at `~/mbi/target/report/index.html`:
++
+[source,shell]
+----
+amok -w ~/mbi report
+----
+
+If a build fails, fix the cause and run `amok -w ~/mbi build` again: everything that is up to date is
+skipped (see <<incremental-builds>>).
+
+NOTE: Without `-w`, the workspace is `/var/tmp/amok`.
+A relative `-w` path is resolved under `/var/tmp/amok`, not under the current directory.
+
+The lookaside cache defaults to `/var/cache/amok`, which normal users cannot write to.
+Either create it once (see <<sharing-the-cache>>) or point amok at a directory you own with `-c`:
+
+[source,shell]
+----
+amok -w ~/mbi -c ~/.cache/amok build
+----
+
+[[configuration]]
+== Configuration
+
+The workspace configuration lives in `amok.yaml`:
+
+[source,yaml]
+----
+lookaside_url: https://src.fedoraproject.org/lookaside/pkgs
+distgit_rpm_url: https://src.fedoraproject.org/rpms
+distgit_branch: rawhide
+
+platform:
+  mock_config: fedora-rawhide-x86_64
+
+macros:                        # passed to every stage
+  _with_bootstrap: 1
+
+phases:                        # stages in build order
+  b2:                          # a plain list of components
+    - apache-parent
+    - plexus-utils
+  nb2:                         # a stage with its own macros
+    macros:
+      _with_bootstrap: 0
+    components:
+      - apache-parent
+      - plexus-utils
+  a1:
+    - ant
+----
+
+[cols="1,3"]
+|===
+|Key |Meaning
+
+|`lookaside_url`
+|Base URL of the lookaside cache that holds the tarballs listed in each package's `sources` file.
+
+|`distgit_rpm_url`
+|Base URL of the dist-git repositories; component `foo` is fetched from `<distgit_rpm_url>/foo.git`.
+
+|`distgit_branch`
+|Branch that `amok git clone` checks out (default `HEAD`, the repository's default branch).
+
+|`platform.mock_config`
+|The distribution to build for: the name of a Mock config, looked up in `~/.config/mock` and `/etc/mock`
+like `mock -r` does, or a path to a `.cfg` file. Its repositories, build root, release and bootstrap image
+are used as they are.
+
+|`macros`
+|RPM macros passed to every stage; a stage's own `macros` override them.
+
+|`phases`
+|Build stages in build order, as a mapping from stage name to either a list of components or a mapping
+with `components` and the optional `macros`. Macros are passed to both the SRPM and the binary RPM build of
+every component in the stage.
+The name is used for the stage's directory under `target/` and in logs and the report; it may contain
+letters, digits, `.`, `_`, `+` and `-`.
+
+|`cache_dir`
+|Location of the lookaside cache, overridden by `-c`. Default `/var/cache/amok`.
+
+|`distgit_module_url`
+|Written by `init`; currently unused.
+|===
+
+=== mbici-config files
+
+`amok.yaml` can also use the layout of the
+https://github.com/mizdebsk/mbici-config[mbici-config] bootstrap files, such as
+https://github.com/mizdebsk/mbici-config/blob/master/yaml/bootstrap-all-rawhide.yaml[bootstrap-all-rawhide.yaml].
+In that layout:
+
+* each top-level key whose value is a list of component names is a stage named after the key, in file order;
+* `<stage>-macros` holds the macros of a stage, merged over the global `macros` mapping;
+* replace its `platform` section (repositories and a package list) with `platform: {mock_config: ...}`.
+
+This layout is used only if `phases` lists no stages.
+Add `lookaside_url`, `distgit_rpm_url` and `distgit_branch` to the file, because mbici-config does not
+define them.
+
+[[package-sources]]
+== Package sources
+
+Every component is built from `<workspace>/rpms/<component>`, exactly as that directory is: whatever branch
+is checked out, including uncommitted changes. amok never changes git state during a build; the report
+shows each package's branch and commit, and whether it had uncommitted changes.
+
+`rpms` can be a symlink to a directory of dist-git clones you already work in, for example clones made
+with `fedpkg clone`. Directories in it that are not components are ignored.
+
+=== Working with the clones
+
+`amok git <args>` runs `git <args>` in every component clone, several at a time (`-j`), and prints the
+output of each one that has something to say:
+
+[source,shell]
+----
+amok git clone              # clone the missing components (special case, see below)
+amok git switch f43         # switch every clone to a branch
+amok git fetch              # download new commits, leaving your branches and files alone
+amok git pull --rebase      # bring each branch up to date, replaying your own commits on top
+amok git status -s          # list uncommitted changes
+----
+
+`amok git clone [options]` clones each component that has no directory in `rpms/` from
+`<distgit_rpm_url>/<component>.git`, on the branch `distgit_branch`. Other options are passed to
+`git clone`.
+
+To use another tool, list the components and pipe them to it, for example from inside `rpms/`:
+
+[source,shell]
+----
+amok list-components --missing | xargs -n 1 fedpkg clone
+----
+
+=== Lookaside sources
+
+The tarballs listed in each package's `sources` file are downloaded once into a cache shared by all
+workspaces, verified against their hash, and hard-linked into the package directory, like
+`fedpkg sources` would place them. They are copied instead when the cache is on a different file system,
+or when the kernel forbids linking a file owned by another user (`fs.protected_hardlinks`).
+A tarball that already exists and does not match its hash is left alone and noted in the report.
+
+[[sharing-the-cache]]
+=== Sharing the cache
+
+To let several users share `/var/cache/amok`, create it once as a group-writable directory with the
+setgid bit, owned by a group the users belong to:
+
+[source,shell]
+----
+sudo install -d -m 2775 -g mock /var/cache/amok
+----
+
+Tarballs are downloaded to a temporary file and renamed into place after verification, so concurrent
+builds using the same cache are safe.
+
+== Commands
+
+Global options come before the command name:
+
+[cols="1,3"]
+|===
+|Option |Meaning
+
+|`-w`, `--workspace DIR`
+|Workspace directory (default `/var/tmp/amok`; relative paths are resolved under it).
+
+|`-c`, `--cache-dir DIR`
+|Lookaside cache directory (default: `cache_dir` from `amok.yaml`, else `/var/cache/amok`).
+
+|`-d`, `--debug`
+|Verbose logging, including every external command that is run.
+
+|`-v`, `--version`
+|Print the version and exit.
+|===
+
+`init [-t TEMPLATE] [-f]`::
+Create the workspace and a starter `amok.yaml`.
+`TEMPLATE` is `fedora` (Rawhide) or `fedora:<version>`; it sets the Fedora dist-git and lookaside URLs,
+the dist-git branch, and `platform.mock_config` to the matching Mock config for the host architecture.
+An existing workspace (a directory containing `amok.yaml`) is only re-initialized with `-f`, which deletes it
+first. In any other existing directory, `init` adds its files and deletes nothing.
+
+`plan`::
+Write a summary of the configured platform, stages, components and macros to `target/plan.yaml`.
+
+`list-components [--missing | --present]`::
+Print the configured components, one per line, optionally only those without (`--missing`) or with
+(`--present`) a directory in `rpms/`.
+
+`git [-j N] GIT_ARGS...`::
+Run `git GIT_ARGS...` in every component clone; `git clone` clones the missing components instead.
+See <<package-sources>>.
+
+`build [-r RUNNER] [-f [COMPONENT...]] [--refresh-platform] [-j N]`::
+Run the pipeline, redoing only what is out of date (see <<incremental-builds>>).
++
+--
+* `-r`, `--runner`: build backend, `mock` (default), `koji` or `copr`; see <<status>>.
+* `-f`, `--force`: rebuild the given components, or all components if none are given, even if they are up
+  to date.
+* `--refresh-platform`: treat the platform as changed and rebuild everything. amok cannot see updates in the
+  distribution's live repositories, so use this to rebuild with them.
+* `-j`, `--jobs`: number of packages whose sources are prepared in parallel (default 8).
+--
+
+`report`::
+Render `target/state.yaml` as an HTML report in `target/report/index.html`.
+
+== Workspace layout
+
+----
+<workspace>/
+  amok.yaml                 configuration
+  rpms/<component>/         package sources (dist-git clones); `rpms` may be a symlink
+  target/
+    plan.yaml               output of `amok plan`
+    state.yaml              status of the last run, used by `amok report`
+    platform/stamp.yaml     identity of the platform (Mock config and last refresh)
+    <stage>/<component>/    per-component build directory:
+      srpm/                   SRPM and Mock logs
+      rpm/                    binary RPMs and Mock logs
+      srpm-build.log          output of the SRPM build
+      rpm-build.log           output of the binary RPM build
+      mock.cfg                Mock configuration used for the build
+      srpm.stamp.yaml         stamp of the SRPM build
+      rpm.stamp.yaml          stamp of the binary RPM build
+    <stage>/repo/           repository of all RPMs built in the stage
+    <stage>/repo.stamp.yaml stamp of the stage repository
+    report/index.html       output of `amok report`
+----
+
+`init` also creates `modules/` and `tests/`, which are reserved for future use.
+
+[[status]]
+== Status and limitations
+
+Amok is a work-in-progress prototype. Not implemented yet:
+
+* The `koji` and `copr` runners are stubs; only `mock` builds anything.
+* Components within a stage are built one after another, although they are independent.
+* Builds use the distribution's live repositories, so they are not reproducible over time; see
+  `--refresh-platform`.
+* Mock keeps its bootstrap chroot (`/var/lib/mock/amok-<config>-bootstrap`) between builds. After
+  updating amok, scrub it once with `mock -r <workspace>/target/<stage>/<component>/mock.cfg --scrub=bootstrap`.
+* Nothing removes old tarballs from the lookaside cache.
+* No integration with Fedora pull request CI yet.
+* No RPM or Python packaging; run from source as shown in <<quick-start>>.
+
+== Development
+
+Code layout under `src/amok`:
+
+[cols="1,3"]
+|===
+|Path |Contents
+
+|`commands/`
+|CLI commands (`init`, `plan`, `list-components`, `git`, `build`, `report`)
+
+|`phases/`
+|Pipeline phases: `platform`, `sources`, and the per-stage `build_phase`
+
+|`runners/`
+|Build backends: `mock`, and the `koji` and `copr` stubs
+
+|`cache.py`
+|Shared lookaside cache and `sources` file parsing
+
+|`config.py`
+|Parsing of `amok.yaml` in both supported layouts
+
+|`workspace.py`
+|Workspace layout and run state
+
+|`report/`
+|HTML report generation
+|===
+
+Commands, phases and runners register themselves by name through the `ABC_named` mixin in
+`util/abc_named.py`; adding a subclass with `name = "..."` makes it available.
+
+Conventions:
+
+* tabs for indentation;
+* YAML for all data files, read and written with `ruamel.yaml`;
+* `argparse` for the command line and `@dataclass` for data containers.
+
+== License
+
+Amok is licensed under the Apache License 2.0. See link:LICENSE[LICENSE] and link:NOTICE[NOTICE].
