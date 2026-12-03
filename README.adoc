@@ -75,14 +75,14 @@ until the whole stage succeeds.
 
 * Python 3.12 or newer with `ruamel.yaml` (`python3-ruamel-yaml`)
 * `git` and `curl`
-* `createrepo_c` and `mock` with its distribution configs (`mock-core-configs`); your user must be a member
-  of the `mock` group
+* `createrepo_c` and `mock` with its distribution configs (`mock-core-configs`) and its `rpmautospec`
+  plugin (`mock-rpmautospec`); your user must be a member of the `mock` group
 
 On Fedora:
 
 [source,shell]
 ----
-sudo dnf install python3 python3-ruamel-yaml git curl createrepo_c mock mock-core-configs
+sudo dnf install python3 python3-ruamel-yaml git curl createrepo_c mock mock-core-configs mock-rpmautospec
 sudo usermod -aG mock "$USER"   # log in again afterwards
 ----
 
@@ -233,6 +233,8 @@ define them.
 Every component is built from `<workspace>/rpms/<component>`, exactly as that directory is: whatever branch
 is checked out, including uncommitted changes. amok never changes git state during a build; the report
 shows each package's branch and commit, and whether it had uncommitted changes.
+Specs using `%autorelease` and `%autochangelog` get their release and changelog from the clone's git
+history, as in Koji, through Mock's `rpmautospec` plugin.
 
 `rpms` can be a symlink to a directory of dist-git clones you already work in, for example clones made
 with `fedpkg clone`. Directories in it that are not components are ignored.

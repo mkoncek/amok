@@ -10,11 +10,18 @@ from typing import override
 from amok.runners import (
 	Runner, SrpmTask, RpmTask, RepoTask, TaskResult, TaskStatus, run_command,
 )
+from amok.config import PlatformConfig
 from amok.stamp import fingerprint
 
 
 class MockRunner(Runner, name = "mock"):
 	"""Build RPMs using mock locally."""
+
+	def __init__(self, workspace_root: Path, platform: PlatformConfig):
+		super().__init__(workspace_root, platform)
+		# Mock aborts when a config enables a plugin it cannot import.
+		if not glob.glob("/usr/lib*/python3*/site-packages/mockbuild/plugins/rpmautospec.py"):
+			raise RuntimeError("Mock's rpmautospec plugin is missing; install it with 'sudo dnf install mock-rpmautospec'")
 
 	@override
 	def build_srpm(self, task: SrpmTask) -> TaskResult:
@@ -153,6 +160,8 @@ class MockRunner(Runner, name = "mock"):
 			"# RPM 6 can enforce signatures, but locally built stage packages are unsigned.",
 			"# Mock also writes these files into the bootstrap, whose RPM installs the buildroot.",
 			"config_opts['files']['etc/rpm/macros.amok'] = '%_pkgverify_level digest\\n'",
+			"# Compute %autorelease and %autochangelog from the clone's git history, like Koji.",
+			"config_opts['plugin_conf']['rpmautospec_enable'] = True",
 		]
 		if repo_entries:
 			lines.append(f"config_opts['dnf.conf'] += {repo_entries!r}")
