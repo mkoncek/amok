@@ -52,7 +52,8 @@ your changes:
 
 |SRPM
 |The package's tracked files as they are on disk, uncommitted edits included (untracked files are
-ignored); its lookaside tarballs; the stage macros; the Mock configuration; the platform.
+ignored); its current commit, because `%autorelease` and `%autochangelog` depend on the git history; its
+lookaside tarballs; the stage macros; the Mock configuration; the platform.
 
 |binary RPMs
 |The SRPM's content (file digests and requirements, so an SRPM rebuilt to the same content does not

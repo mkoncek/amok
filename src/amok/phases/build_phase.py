@@ -11,13 +11,15 @@ from amok.config import StageConfig
 from amok.phases import Phase
 from amok.runners import RepoTask, RpmTask, SrpmTask, TaskStatus
 from amok.stamp import Stamp, current_stamp, fingerprint, sha256_file
-from amok.util.git import tracked_file_hashes
+from amok.util.git import git, tracked_file_hashes
 from amok.workspace import PhaseState, RunState, TaskState
 
 
 def source_tree_fingerprint(package_dir: Path) -> list:
 	if (package_dir / ".git").exists():
-		return tracked_file_hashes(package_dir)
+		# rpmautospec derives release and changelog from history, so commits matter, not only content.
+		head = git("rev-parse", "HEAD", cwd = package_dir).strip()
+		return [("HEAD", head), *tracked_file_hashes(package_dir)]
 	return sorted((str(f.relative_to(package_dir)), sha256_file(f)) for f in package_dir.rglob("*") if f.is_file())
 
 
