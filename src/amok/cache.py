@@ -91,21 +91,6 @@ class LookasideCache:
 			tmp.unlink(missing_ok = True)
 		return path
 
-	def digests(self, package_dir: Path) -> list[tuple[str, str, str]]:
-		"""(file name, algo, actual digest) of each lookaside file listed in the package's 'sources'."""
-		sources = package_dir / "sources"
-		if not sources.exists():
-			return []
-		result = []
-		for algo, filename, digest in parse_sources(sources):
-			target = package_dir / filename
-			cached = self.lookaside_dir / algo / digest
-			# Blobs linked from the cache were verified on download.
-			if not (cached.exists() and os.path.samefile(target, cached)):
-				digest = file_digest(target, algo)
-			result.append((filename, algo, digest))
-		return result
-
 	@staticmethod
 	def _mkdir(path: Path) -> None:
 		if path.is_dir():

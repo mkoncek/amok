@@ -1,4 +1,5 @@
 import logging
+import os
 import subprocess
 import time
 
@@ -6,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import override
 
-from amok.cache import LookasideCache
+from amok.cache import LookasideCache, parse_sources
 from amok.config import StageConfig
 from amok.phases import Phase
 from amok.runners import RepoTask, RpmTask, SrpmTask, TaskStatus
@@ -15,12 +16,56 @@ from amok.util.git import git, tracked_file_hashes
 from amok.workspace import PhaseState, RunState, TaskState
 
 
-def source_tree_fingerprint(package_dir: Path) -> list:
-	if (package_dir / ".git").exists():
-		# rpmautospec derives release and changelog from history, so commits matter, not only content.
-		head = git("rev-parse", "HEAD", cwd = package_dir).strip()
-		return [("HEAD", head), *tracked_file_hashes(package_dir)]
-	return sorted((str(f.relative_to(package_dir)), sha256_file(f)) for f in package_dir.rglob("*") if f.is_file())
+def spec_input_files(package_dir: Path, macros: dict[str, str]) -> list[str]:
+	"""Names of the Source and Patch files the spec puts into the SRPM, evaluated with the stage macros."""
+	spec = sorted(package_dir.glob("*.spec"))[0]
+	command = ["rpmspec", "-q", "--srpm", "--qf", "[%{SOURCE}\\n][%{PATCH}\\n]"]
+	for key, value in macros.items():
+		command += ["--define", f"{key} {value}"]
+	process = subprocess.run(
+		[*command, spec.name], cwd = package_dir,
+		stdin = subprocess.DEVNULL, capture_output = True, text = True,
+	)
+	if process.returncode != 0:
+		raise RuntimeError(f"rpmspec cannot parse {spec}: {process.stderr.strip()}")
+	return sorted(set(process.stdout.split()))
+
+
+def source_fingerprint(package_dir: Path, macros: dict[str, str], cache: LookasideCache) -> list:
+	"""Everything in a package directory that can change its SRPM."""
+	if not (package_dir / ".git").exists():
+		return sorted((str(f.relative_to(package_dir)), sha256_file(f)) for f in package_dir.rglob("*") if f.is_file())
+
+	# rpmautospec derives release and changelog from history, so commits matter, not only content.
+	head = git("rev-parse", "HEAD", cwd = package_dir).strip()
+	parts: list = [("HEAD", head), tracked_file_hashes(package_dir)]
+	try:
+		names = spec_input_files(package_dir, macros)
+	except (RuntimeError, IndexError) as e:
+		# Without the spec's file list, take every untracked file that git does not ignore.
+		logging.warning("%s; fingerprinting all untracked files instead", e)
+		names = git("ls-files", "-z", "--others", "--exclude-standard", cwd = package_dir).split("\0")
+		names = sorted(n for n in names if n)
+
+	listed = {}
+	if (package_dir / "sources").exists():
+		listed = {filename: (algo, digest) for algo, filename, digest in parse_sources(package_dir / "sources")}
+	inputs = []
+	for name in names:
+		path = package_dir / name
+		if not path.is_file():
+			inputs.append((name, "missing"))
+			continue
+		# Tarballs still linked from the lookaside cache were verified there; no need to rehash them.
+		if name in listed:
+			algo, digest = listed[name]
+			blob = cache.lookaside_dir / algo / digest
+			if blob.exists() and os.path.samefile(path, blob):
+				inputs.append((name, f"{algo}:{digest}"))
+				continue
+		inputs.append((name, f"sha256:{sha256_file(path)}"))
+	parts.append(("inputs", inputs))
+	return parts
 
 
 def srpm_content(srpm: Path) -> str:
@@ -112,7 +157,7 @@ class BuildPhase(Phase, name = "build"):
 			mock_config = self.runner.generate_mock_config(repo_paths, macros)
 
 			srpm_fp = fingerprint(
-				"srpm", source_tree_fingerprint(source_dir), self.cache.digests(source_dir),
+				"srpm", source_fingerprint(source_dir, macros, self.cache),
 				mock_config, platform,
 			)
 			srpm_stamp = None if force else current_stamp(srpm_stamp_file, srpm_fp, task_dir)
